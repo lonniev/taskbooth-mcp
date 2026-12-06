@@ -30,7 +30,7 @@ import secrets
 import time
 from typing import Any
 
-from taskbooth_mcp import artists, feed, orgs, terms
+from taskbooth_mcp import artists, feed, orgs, pitches, terms
 from taskbooth_mcp.agreement import VERDICTS, inspection_hash, offer_hash, offer_statement
 from taskbooth_mcp.escrow import FUNDED_STATES, INVOICED, SETTLED, escrow_summary
 from taskbooth_mcp.lifecycle import (
@@ -132,6 +132,13 @@ def checked_https(value: Any, what: str, limit: int = 500, *, required: bool = F
     if url and (not url.startswith("https://") or any(c.isspace() for c in url)):
         raise ValueError(f"The {what} must be an https:// address.")
     return url
+
+
+def checked_deliverables(items: Any) -> list[str]:
+    """What the work hands over, one line each, at most :data:`MAX_DELIVERABLES`."""
+    if not isinstance(items, list) or len(items) > MAX_DELIVERABLES:
+        raise ValueError(f"The deliverables are a list of at most {MAX_DELIVERABLES}.")
+    return [_text(d, "deliverable", 200, required=True) for d in items]
 
 
 def checked_site(value: Any) -> str:
@@ -311,9 +318,7 @@ def checked_cover(value: Any, rubric: dict[str, Any], *, purchaser: str = "",
     digest = _text(value.get("spec_hash", ""), "spec hash", 64)
     if digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
         raise ValueError("The spec hash is a sha256 in 64 lowercase hex characters.")
-    items = value.get("deliverables", [])
-    if not isinstance(items, list) or len(items) > MAX_DELIVERABLES:
-        raise ValueError(f"The deliverables are a list of at most {MAX_DELIVERABLES}.")
+    items = checked_deliverables(value.get("deliverables", []))
     deemed = value.get("deemed_grade", "")
     if deemed:
         deemed = _grade(rubric, deemed)[0]["name"]
@@ -344,7 +349,7 @@ def checked_cover(value: Any, rubric: dict[str, Any], *, purchaser: str = "",
         "terms_hash": terms.terms_hash(),
         "spec_url": url,
         "spec_hash": digest,
-        "deliverables": [_text(d, "deliverable", 200, required=True) for d in items],
+        "deliverables": items,
         "deemed_grade": deemed,
         "deemed_acceptance_days": days,
         "ip_option": ip,
@@ -476,6 +481,12 @@ class TaskStore:
              "artist_npub TEXT NOT NULL, viewer_npub TEXT NOT NULL, PRIMARY KEY (artist_npub, viewer_npub))"),
             (f"CREATE INDEX IF NOT EXISTS idx_taskbooth_artist_viewers_viewer "
              f"ON {self._t('taskbooth_artist_viewers')}(viewer_npub)"),
+            (f"CREATE TABLE IF NOT EXISTS {self._t('taskbooth_pitches')} ("
+             "pitch_id TEXT PRIMARY KEY, artist_npub TEXT NOT NULL, client_npub TEXT NOT NULL, "
+             "state TEXT NOT NULL, task_id TEXT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, "
+             "expires_at BIGINT NOT NULL, data_enc TEXT NOT NULL)"),
+            f"CREATE INDEX IF NOT EXISTS idx_taskbooth_pitches_artist ON {self._t('taskbooth_pitches')}(artist_npub)",
+            f"CREATE INDEX IF NOT EXISTS idx_taskbooth_pitches_client ON {self._t('taskbooth_pitches')}(client_npub)",
         ):
             await self._neon._execute(sql, [])
 
@@ -776,14 +787,20 @@ class TaskStore:
         cover: dict[str, Any] | None = None,
         milestones: list[dict[str, Any]] | None = None,
         escrow_mints: tuple[str, ...] = (),
+        pitch_id: str = "",
         at: int | None = None,
     ) -> str:
         """Post a task. The purchaser may name themselves in the audience.
 
-        ``escrow_mints`` are the mints this Operator offers for escrow.
+        ``escrow_mints`` are the mints this Operator offers for escrow. A ``pitch_id``
+        posts it from a pitch sent to the purchaser: it is for that pitch's artist
+        alone, and the pitch is accepted with it, or neither happens.
         """
         at = int(time.time()) if at is None else at
         purchaser = checked_npub(purchaser, "purchaser")
+        pitch = await self._pitch_to_accept(purchaser, pitch_id, at) if pitch_id else None
+        if pitch:
+            audience = pitches.audience_for(audience, pitch["artist"])
         needed_by, data = self._terms(
             purchaser, title=title, rubric=rubric, audience=audience, needed_by=needed_by,
             description=description, earliest_start=earliest_start, every_days=every_days,
@@ -796,11 +813,19 @@ class TaskStore:
             raise ValueError("A commission is filed in a Project of an Organization you are in: "
                              "pass its org_id and project_id.")
         task_id = new_id()
-        await self._insert(
-            task_id=task_id, purchaser=purchaser, needed_by=needed_by, series_id=task_id, occurrence=0,
-            org_id=org_id, project_id=project_id,
-            data=data, actor=purchaser, action="post", at=at,
-        )
+        if pitch:
+            data["pitch_id"] = pitch["pitch_id"]
+            await self._accept_pitch(pitch["pitch_id"], task_id, at)
+        try:
+            await self._insert(
+                task_id=task_id, purchaser=purchaser, needed_by=needed_by, series_id=task_id, occurrence=0,
+                org_id=org_id, project_id=project_id,
+                data=data, actor=purchaser, action="post", at=at,
+            )
+        except Exception:
+            if pitch:
+                await self._reopen_pitch(pitch["pitch_id"], task_id, at)
+            raise
         return task_id
 
     @staticmethod
@@ -1910,6 +1935,8 @@ class TaskStore:
         )
         viewers = frozenset(r["viewer_npub"] for r in await self._rows(
             f"SELECT viewer_npub FROM {self._t('taskbooth_artist_viewers')} WHERE artist_npub = $1", [str(of)]))
+        if rows and npub not in viewers and await self._pitched(str(of), npub):
+            viewers |= {npub}
         if not rows or not artists.may_see(rows[0]["npub"], rows[0]["listing"], viewers, npub):
             if rows or npub != of:
                 raise NotYours("No artist profile for that npub is yours to see.")
@@ -1919,6 +1946,139 @@ class TaskStore:
         if npub == row["npub"]:
             profile |= {"listing": row["listing"], "viewers": sorted(viewers)}
         return profile
+
+    # -- pitches -------------------------------------------------------------
+
+    _PITCH_COLUMNS = "pitch_id, artist_npub, client_npub, state, task_id, created_at, updated_at, expires_at, data_enc"
+
+    def _pitch(self, row: dict[str, Any], at: int) -> dict[str, Any]:
+        return {
+            "pitch_id": row["pitch_id"], "artist": row["artist_npub"], "client": row["client_npub"],
+            "state": pitches.state_of(row["state"], int(row["expires_at"]), at), "task_id": row["task_id"] or "",
+            "created_at": int(row["created_at"]), "updated_at": int(row["updated_at"]),
+            "expires_at": int(row["expires_at"]), **self._open(row["data_enc"]),
+        }
+
+    def _proposal(self, value: Any) -> dict[str, Any]:
+        return pitches.checked_proposal(value, text=_text, whole=_whole, rubric=checked_rubric,
+                                        deliverables=checked_deliverables, most_deposit=MAX_DEPOSIT_PCT)
+
+    async def _pitched(self, artist: str, client: str) -> bool:
+        """Whether ``artist`` has ever pitched to ``client``: then the client may read their invite-only profile."""
+        return bool(await self._rows(
+            f"SELECT 1 FROM {self._t('taskbooth_pitches')} WHERE artist_npub = $1 AND client_npub = $2 LIMIT 1",
+            [artist, client]))
+
+    async def send_pitch(self, artist: str, client: str, proposal: Any, message: Any = "", expires_at: Any = 0,
+                         at: int | None = None) -> str:
+        """Send ``client`` a pitch from ``artist``. At most :data:`pitches.MAX_OPEN` stay open to one client."""
+        at = int(time.time()) if at is None else at
+        artist = checked_npub(artist, "artist")
+        client = pitches.checked_client(artist, checked_npub(client, "client"))
+        data = {"message": _text(message, "message", pitches.MAX_MESSAGE), "proposal": self._proposal(proposal)}
+        expires = pitches.checked_expiry(expires_at, at, whole=_whole)
+        open_now = await self._rows(
+            f"SELECT COUNT(*) AS n FROM {self._t('taskbooth_pitches')} "
+            "WHERE artist_npub = $1 AND client_npub = $2 AND state = $3 AND expires_at > $4",
+            [artist, client, pitches.SENT, at])
+        if int(open_now[0]["n"]) >= pitches.MAX_OPEN:
+            raise ValueError(f"You already have {pitches.MAX_OPEN} pitches open to this client. "
+                             "Withdraw one, or wait for an answer.")
+        pitch_id = new_id()
+        await self._neon._execute(
+            f"INSERT INTO {self._t('taskbooth_pitches')} ({self._PITCH_COLUMNS}) "
+            "VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, $7)",
+            [pitch_id, artist, client, pitches.SENT, at, expires, self._seal(data)])
+        return pitch_id
+
+    async def pitch(self, npub: str, pitch_id: str, at: int | None = None) -> dict[str, Any]:
+        """A pitch its artist or its client may read; anyone else is told there is none."""
+        at = int(time.time()) if at is None else at
+        rows = await self._rows(
+            f"SELECT {self._PITCH_COLUMNS} FROM {self._t('taskbooth_pitches')} WHERE pitch_id = $1", [str(pitch_id)])
+        if not rows or npub not in (rows[0]["artist_npub"], rows[0]["client_npub"]):
+            raise NotYours("No pitch with that id is yours to see.")
+        return self._pitch(rows[0], at)
+
+    async def pitches_of(self, npub: str, role: str = "", state: str = "", at: int | None = None) -> list[dict[str, Any]]:
+        """The pitches ``npub`` sent (``role`` "sent"), received ("received"), or both, newest first."""
+        at = int(time.time()) if at is None else at
+        columns = {"sent": ["artist_npub"], "received": ["client_npub"], "": ["artist_npub", "client_npub"]}
+        if role not in columns:
+            raise ValueError('The role is "sent", "received", or "" for both.')
+        if state and state not in pitches.STATES:
+            raise ValueError(f"A pitch's state is one of: {', '.join(pitches.STATES)}.")
+        where = " OR ".join(f"{c} = $1" for c in columns[role])
+        rows = await self._rows(
+            f"SELECT {self._PITCH_COLUMNS} FROM {self._t('taskbooth_pitches')} WHERE {where} "
+            "ORDER BY created_at DESC, pitch_id", [npub])
+        return [p for p in (self._pitch(r, at) for r in rows) if not state or p["state"] == state]
+
+    async def _settle_pitch(self, npub: str, pitch_id: str, party: str, to: str, at: int,
+                            change: dict[str, Any] | None = None, expires_at: int | None = None) -> dict[str, Any]:
+        """Move a sent, unexpired pitch to ``to`` (or keep it sent, changed) as its ``party``: "artist" or "client"."""
+        found = await self.pitch(npub, pitch_id, at)
+        if found[party] != npub:
+            raise ValueError(f"Only the pitch's {party} may do that.")
+        if found["state"] != pitches.SENT:
+            raise ValueError(f"That pitch is {found['state']}; only a sent pitch can change.")
+        data = {k: found[k] for k in ("message", "proposal", "reason") if k in found} | (change or {})
+        moved = await self._rows(
+            f"UPDATE {self._t('taskbooth_pitches')} SET state = $1, updated_at = $2, expires_at = $3, data_enc = $4 "
+            "WHERE pitch_id = $5 AND state = $6 AND expires_at > $2 RETURNING pitch_id",
+            [to, at, found["expires_at"] if expires_at is None else expires_at, self._seal(data), pitch_id, pitches.SENT])
+        if not moved:
+            raise ValueError("That pitch changed just now; read it again.")
+        return await self.pitch(npub, pitch_id, at)
+
+    async def revise_pitch(self, artist: str, pitch_id: str, proposal: Any = None, message: Any = None,
+                           expires_at: Any = None, at: int | None = None) -> dict[str, Any]:
+        """Change a sent pitch's proposal, message or expiry; what is not given stays."""
+        at = int(time.time()) if at is None else at
+        change: dict[str, Any] = {}
+        if proposal is not None:
+            change["proposal"] = self._proposal(proposal)
+        if message is not None:
+            change["message"] = _text(message, "message", pitches.MAX_MESSAGE)
+        expires = None if expires_at is None else pitches.checked_expiry(expires_at, at, whole=_whole)
+        return await self._settle_pitch(artist, pitch_id, "artist", pitches.SENT, at, change, expires)
+
+    async def withdraw_pitch(self, artist: str, pitch_id: str, at: int | None = None) -> dict[str, Any]:
+        at = int(time.time()) if at is None else at
+        return await self._settle_pitch(artist, pitch_id, "artist", pitches.WITHDRAWN, at)
+
+    async def decline_pitch(self, client: str, pitch_id: str, reason: Any = "", at: int | None = None) -> dict[str, Any]:
+        at = int(time.time()) if at is None else at
+        return await self._settle_pitch(client, pitch_id, "client", pitches.DECLINED, at,
+                                        {"reason": _text(reason, "reason", 500)})
+
+    async def _pitch_to_accept(self, client: str, pitch_id: str, at: int) -> dict[str, Any]:
+        """The sent pitch ``client`` posts a commission from. One not theirs to see is refused as a post is."""
+        try:
+            found = await self.pitch(client, pitch_id, at)
+        except NotYours as exc:
+            raise ValueError(str(exc)) from None
+        if found["client"] != client:
+            raise ValueError("Only the client a pitch was sent to may post from it.")
+        if found["state"] != pitches.SENT:
+            raise ValueError(f"That pitch is {found['state']}; only a sent pitch can be posted from.")
+        return found
+
+    async def _accept_pitch(self, pitch_id: str, task_id: str, at: int) -> None:
+        """Mark a sent pitch accepted by ``task_id``, unless it changed since it was read."""
+        moved = await self._rows(
+            f"UPDATE {self._t('taskbooth_pitches')} SET state = $1, task_id = $2, updated_at = $3 "
+            "WHERE pitch_id = $4 AND state = $5 AND expires_at > $3 RETURNING pitch_id",
+            [pitches.ACCEPTED, task_id, at, pitch_id, pitches.SENT])
+        if not moved:
+            raise ValueError("That pitch changed as you posted; read it again.")
+
+    async def _reopen_pitch(self, pitch_id: str, task_id: str, at: int) -> None:
+        """Undo :meth:`_accept_pitch` when the task it was accepted by could not be written."""
+        await self._neon._execute(
+            f"UPDATE {self._t('taskbooth_pitches')} SET state = $1, task_id = NULL, updated_at = $2 "
+            "WHERE pitch_id = $3 AND task_id = $4",
+            [pitches.SENT, at, pitch_id, task_id])
 
     async def publish_feed(self, owner: str, name: str, zone: str, at: int | None = None,
                            site: str = "") -> dict[str, Any]:

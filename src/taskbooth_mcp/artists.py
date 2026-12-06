@@ -9,7 +9,8 @@ Name, picture and the like come from the npub's own Nostr profile, not from here
 A profile is never listed anywhere. Its ``listing`` says who may read it:
 
 - ``private`` (the default): only the artist.
-- ``invite``: the artist and the npubs they name as viewers.
+- ``invite``: the artist, the npubs they name as viewers, and every client
+  they have sent a pitch to (:mod:`taskbooth_mcp.pitches`).
 
 A viewer sees the profile, never who else may see it. Rates are a starting
 point; what a client is asked to pay is what the commission they post says.
