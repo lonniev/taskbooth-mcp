@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Changes not yet released live in `changelog.d/`, one file per change — see the README there for why, and `scripts/changelog.py` for what folds them in at release time.
 
+## [0.14.0] — 2026-12-06
+
+### Added
+
+- Pitches. An artist offers one client a commission with `taskbooth_send_pitch`: a message and a proposal (title, brief, deliverables, grades in sats, deposit, needed-by time), read only by the two of them, open for 30 days unless set otherwise (at most 90), at most 3 open from one artist to one client, and never to oneself. `taskbooth_list_pitches` and `taskbooth_get_pitch` read them; the artist may `taskbooth_revise_pitch` or `taskbooth_withdraw_pitch` one still open, and the client may `taskbooth_decline_pitch` it with a reason the artist reads. A pitch past its time reads as expired. A client the artist has pitched to may read the artist's invite-only profile. One new table, `taskbooth_pitches`, made by `ensure_schema`.
+
+### Changed
+
+- `taskbooth_post_task` takes an optional `pitch_id`: the client posts a commission from a pitch sent to them. It is for the pitch's artist alone (an empty audience, or only them; anyone else is refused), the pitch reads as accepted with the new task's id, and the task carries the `pitch_id`. A pitch that changed meanwhile (withdrawn, declined, expired, already accepted) refuses the post and keeps nothing. Without `pitch_id`, posting is unchanged.
+
 ## [0.13.0] — 2026-12-06
 
 ### Added
