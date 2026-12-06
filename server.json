@@ -4,7 +4,7 @@
   "title": "Task Booth",
   "description": "Task Booth — work with a signed rubric, paid in sats once graded — a Tollbooth DPYC™ Operator",
   "websiteUrl": "https://cafe.tollbooth-dpyc.com/products/taskbooth-mcp",
-  "version": "0.12.3",
+  "version": "0.13.0",
   "repository": {
     "url": "https://github.com/lonniev/taskbooth-mcp",
     "source": "github"
