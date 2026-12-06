@@ -5,6 +5,46 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Changes not yet released live in `changelog.d/`, one file per change — see the README there for why, and `scripts/changelog.py` for what folds them in at release time.
 
+## [0.13.0] — 2026-12-06
+
+### Added
+
+- Artist profiles. `taskbooth_save_artist_profile` keeps what an artist shows clients: a headline, up to 8 disciplines, a few words about their work, a rate card in sats, availability and up to 12 portfolio links. Nothing lists a profile. It is `private` (the artist alone) or `invite` (the artist and up to 500 npubs they name). `taskbooth_get_artist_profile` reads your own, whole, or one an artist lets you read, without who else may; one you may not read is refused in the same words as one that does not exist. Two new tables, `taskbooth_artist_profiles` and `taskbooth_artist_viewers`, are made by `ensure_schema`; nothing existing changes.
+
+### Changed
+
+- Directory listings now name this service as part of Tollbooth DPYC™, link its page, and are claimed on Glama; a release whose listing drifts stops before the registry.
+
+- tollbooth-dpyc 0.131.1 → 0.133.0. The standard tools now register from
+  `tollbooth.tools.<area>` modules instead of inline in `runtime.py`, so
+  those tools log under `tollbooth.tools.<area>`. Tool names, schemas and
+  descriptions are unchanged; `open_channel` results gain `courier_url`.
+
+- tollbooth-dpyc 0.133.0 → 0.133.1. A second courier request (npub proof, peer grant,
+  signature) while the first can still be answered now returns the open
+  request's nonce instead of replacing it, and sends no second DM; a process
+  that remembers an older channel checks the vault before refusing a nonce.
+
+- tollbooth-dpyc 0.133.1 → 0.133.2. `request_npub_proof`, `request_peer_grant`
+  and `request_signature` now pass through the `courier_url` `open_channel`
+  already builds, for a fresh request and for one that is still open, so a
+  patron can read and answer the DM in the browser at
+  `https://courier.tollbooth-dpyc.com`.
+
+- tollbooth-dpyc 0.133.2 → 0.135.0. 0.134.0 adds a standard tool,
+  `request_topup_url`, and a `GET /topup` route: an HTTPS link that answers 402
+  with an L402 challenge over the standard `purchase_credits` invoice and
+  credits the patron when it is paid. Its origin comes from the Oracle's
+  registered `service_url` for this operator; without one the tool answers
+  `topup_url_unavailable` before anything is invoiced. 0.135.0 makes the pricing
+  constraints do what their schemas say: a global `periodic_refresh` limit now
+  counts every patron's calls in its rolling `window_duration`;
+  `surge_pricing` counts a rolling `window` (`15m`, `1h`, `24h`) instead of the
+  current UTC hour; `happy_hour.max_discount` caps `percent_off` instead of
+  taking a further flat amount off; and a coupon use is spent only when the
+  coupon lowered the call's price. If a count a step needs can't be read, the
+  call is refused without charging. No table change.
+
 ## [0.12.3] — 2026-11-26
 
 ### Changed
