@@ -111,6 +111,13 @@ mcp = FastMCP(
         "invite-only for the npubs the artist names. taskbooth_get_artist_profile reads one the "
         "artist lets you read. A client commissions that artist by posting a task with the "
         "artist as its only audience.\n\n"
+        "An artist may also pitch one client: taskbooth_send_pitch sends a message and a proposal "
+        "(title, brief, deliverables, rubric, deposit, needed-by time), read only by the two of them, "
+        "open for 30 days unless set otherwise, at most 3 open to one client. The client accepts by "
+        "posting a commission from it, taskbooth_post_task with its pitch_id: that commission is for "
+        "the artist alone, and the pitch reads as accepted. Otherwise the client may decline it, and "
+        "the artist may revise or withdraw it while it is open. A client pitched to may read the "
+        "artist's invite-only profile.\n\n"
         "taskbooth_mint_facts and taskbooth_find_mints report what is known of Cashu escrow mints: "
         "the NUTs each claims, its uptime and reviews on cashumints.space, the Round Robin Auditor's "
         "record, and this Operator's live lock test there. They judge nothing; the reader does. "
@@ -200,6 +207,12 @@ MINT_TEST_LIST_UUID = "75e6cab5-5f1e-498c-a3a1-8231e1804022"
 DRAFT_TASK_UUID = "f076ae67-8f1d-4ff0-8a15-96cf8564a91f"
 SAVE_ARTIST_PROFILE_UUID = "cde65521-a15c-4b46-8af2-06e1ac36b92d"
 GET_ARTIST_PROFILE_UUID = "62b75661-d3bc-4707-aaed-1a6f87af65fd"
+SEND_PITCH_UUID = "99ce950a-5d7d-4f98-9ca4-d49a0100a995"
+LIST_PITCHES_UUID = "99d7fc49-2416-486d-a6c8-8d91f9c776dc"
+GET_PITCH_UUID = "eb7e467c-21a8-4be0-acbe-15ceadc9f99e"
+REVISE_PITCH_UUID = "ab2797a5-95ab-4256-915f-f0ca8d415f4f"
+WITHDRAW_PITCH_UUID = "6b5e32d8-5911-4e9f-a354-5bf65932aef9"
+DECLINE_PITCH_UUID = "0e8a37b3-2c68-4bb5-9ec3-f792fa716737"
 
 
 def _identity(tool_id: str, capability: str, category: str, title: str, behavior: Any, intent: str) -> ToolIdentity:
@@ -271,6 +284,18 @@ _DOMAIN_TOOLS: list[ToolIdentity] = [
               "Keep what you show clients as an artist, and the npubs you let read it"),
     _identity(GET_ARTIST_PROFILE_UUID, "get_artist_profile", "read", "Read an artist profile", READS,
               "Your own artist profile, or one an artist lets you read"),
+    _identity(SEND_PITCH_UUID, "send_pitch", "write", "Send a pitch", CREATES,
+              "Offer one client a commission, as an artist"),
+    _identity(LIST_PITCHES_UUID, "list_pitches", "read", "List pitches", READS,
+              "The pitches you sent or received"),
+    _identity(GET_PITCH_UUID, "get_pitch", "read", "Read a pitch", READS,
+              "One pitch you sent or received"),
+    _identity(REVISE_PITCH_UUID, "revise_pitch", "write", "Revise a pitch", WRITES,
+              "Change a pitch you sent that is still open"),
+    _identity(WITHDRAW_PITCH_UUID, "withdraw_pitch", "write", "Withdraw a pitch", WRITES,
+              "Take back a pitch you sent that is still open"),
+    _identity(DECLINE_PITCH_UUID, "decline_pitch", "write", "Decline a pitch", WRITES,
+              "Turn down a pitch sent to you"),
     _identity(STANDARD_TERMS_UUID, "standard_terms", "free", "The Standard Terms", READS,
               "The Standard Terms a cover page puts a job under, with the hash a signature covers"),
     _identity(OFFER_TERMS_UUID, "offer_terms", "read", "Read the offer to sign", READS,
@@ -521,6 +546,7 @@ async def post_task(
     cover: dict[str, Any] | None = None,
     milestones: list[dict[str, Any]] | None = None,
     site: str = "",
+    pitch_id: str = "",
     npub: PatronNpub = "",
 ) -> dict[str, Any]:
     """Post a task for others (or yourself) to claim.
@@ -574,6 +600,8 @@ async def post_task(
             at most 90%. Each is payable from its date, and the award pays only what is left.
         site: The site posting it, a short lowercase name such as "chipin". A site lists its own tasks
             and every task posted with no site (taskbooth_list_tasks). Omit for none.
+        pitch_id: Post it from a pitch sent to you (taskbooth_list_pitches). It is then for the artist who
+            sent it alone: give an empty audience, or only them. The pitch reads as accepted with this task.
     """
     db = await store()
     task_id = await db.post(
@@ -581,7 +609,7 @@ async def post_task(
         description=description, earliest_start=earliest_start, every_days=every_days,
         tie_breaker=tie_breaker, assessors=assessors, org_id=org_id, project_id=project_id,
         purchaser_signature=signature, late=late, deposit_pct=deposit_pct, cover=cover, milestones=milestones,
-        site=site, escrow_mints=await escrow_mints(),
+        site=site, escrow_mints=await escrow_mints(), pitch_id=pitch_id,
     )
     return {"ok": True, "task": await db.get(runtime.resolve_npub(npub), task_id)}
 
@@ -1354,8 +1382,8 @@ async def save_artist_profile(
     """Keep the profile you show clients as an artist, replacing the one you had.
 
     Nothing lists it. listing "private" (the default) keeps it to yourself; "invite"
-    lets the npubs in viewers read it with taskbooth_get_artist_profile. A viewer
-    never sees who else may. Your name and picture come from your Nostr profile.
+    lets the npubs in viewers, and any client you send a pitch to, read it with
+    taskbooth_get_artist_profile. A viewer never sees who else may. Your name and picture come from your Nostr profile.
 
     Args:
         headline: One line, e.g. "Portraits in oil, from life or photographs".
@@ -1389,6 +1417,94 @@ async def get_artist_profile(of_npub: str = "", npub: PatronNpub = "") -> dict[s
     caller = runtime.resolve_npub(npub)
     db = await store()
     return {"ok": True, "profile": await _do(db.artist_profile(caller, str(of_npub) or caller))}
+
+
+# ---------------------------------------------------------------------------
+# Pitches
+# ---------------------------------------------------------------------------
+
+
+@tool
+@runtime.paid_tool(SEND_PITCH_UUID)
+async def send_pitch(client_npub: str, proposal: dict[str, Any], message: str = "", expires_at: int = 0,
+                     npub: PatronNpub = "") -> dict[str, Any]:
+    """Offer one client a commission, as an artist. Only the two of you can read it.
+
+    The client accepts by posting a commission from it (taskbooth_post_task with pitch_id),
+    which is for you alone. At most 3 of your pitches stay open to one client, and never to yourself.
+
+    Args:
+        client_npub: Who it is for.
+        proposal: What you offer, as a starting point for their commission:
+            {"title": "…", "brief": "…", "deliverables": ["…"],
+             "rubric": {"grades": [{"name": "Accepted", "sats": 900000}, {"name": "Not accepted", "sats": 0}]},
+             "deposit_pct": 20, "needed_by": <Unix seconds, or 0>}. title and rubric are required.
+        message: A note to them.
+        expires_at: When it stops being open, in Unix seconds, within 90 days. 0 for 30 days.
+    """
+    artist = runtime.resolve_npub(npub)
+    db = await store()
+    pitch_id = await db.send_pitch(artist, client_npub, proposal, message, expires_at)
+    return {"ok": True, "pitch": await db.pitch(artist, pitch_id)}
+
+
+@tool
+@runtime.paid_tool(LIST_PITCHES_UUID)
+async def list_pitches(role: str = "", state: str = "", npub: PatronNpub = "") -> dict[str, Any]:
+    """The pitches you sent or received, newest first.
+
+    Args:
+        role: "sent", "received", or "" for both.
+        state: Only those sent, accepted, declined, withdrawn or expired. "" for all.
+    """
+    db = await store()
+    return {"ok": True, "pitches": await db.pitches_of(runtime.resolve_npub(npub), role, state)}
+
+
+@tool
+@runtime.paid_tool(GET_PITCH_UUID)
+async def get_pitch(pitch_id: str, npub: PatronNpub = "") -> dict[str, Any]:
+    """One pitch you sent or received."""
+    db = await store()
+    return {"ok": True, "pitch": await _do(db.pitch(runtime.resolve_npub(npub), pitch_id))}
+
+
+@tool
+@runtime.paid_tool(REVISE_PITCH_UUID)
+async def revise_pitch(pitch_id: str, proposal: dict[str, Any] | None = None, message: str | None = None,
+                       expires_at: int | None = None, npub: PatronNpub = "") -> dict[str, Any]:
+    """Change a pitch you sent while it is open. What you leave out stays as it was.
+
+    Args:
+        pitch_id: The pitch.
+        proposal: The whole proposal, replacing it, in the shape taskbooth_send_pitch takes.
+        message: The note, replacing it.
+        expires_at: When it stops being open, within 90 days of now. 0 for 30 days from now.
+    """
+    db = await store()
+    return {"ok": True, "pitch": await _do(db.revise_pitch(runtime.resolve_npub(npub), pitch_id, proposal, message,
+                                                           expires_at))}
+
+
+@tool
+@runtime.paid_tool(WITHDRAW_PITCH_UUID)
+async def withdraw_pitch(pitch_id: str, npub: PatronNpub = "") -> dict[str, Any]:
+    """Take back a pitch you sent while it is open."""
+    db = await store()
+    return {"ok": True, "pitch": await _do(db.withdraw_pitch(runtime.resolve_npub(npub), pitch_id))}
+
+
+@tool
+@runtime.paid_tool(DECLINE_PITCH_UUID)
+async def decline_pitch(pitch_id: str, reason: str = "", npub: PatronNpub = "") -> dict[str, Any]:
+    """Turn down a pitch sent to you. The artist sees your reason.
+
+    Args:
+        pitch_id: The pitch.
+        reason: Why, in a line or two. Optional.
+    """
+    db = await store()
+    return {"ok": True, "pitch": await _do(db.decline_pitch(runtime.resolve_npub(npub), pitch_id, reason))}
 
 
 # ---------------------------------------------------------------------------
