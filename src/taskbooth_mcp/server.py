@@ -106,6 +106,11 @@ mcp = FastMCP(
         "taskbooth_receive_inspection_signature. The opinion is advice only; it grades "
         "nothing and holds no escrow key. taskbooth_reputation counts what any npub did on "
         "commissions as client, artist, arbiter and inspector.\n\n"
+        "An artist keeps a profile with taskbooth_save_artist_profile: a headline, disciplines, "
+        "a rate card, availability and portfolio links. Nothing lists it; it is private, or "
+        "invite-only for the npubs the artist names. taskbooth_get_artist_profile reads one the "
+        "artist lets you read. A client commissions that artist by posting a task with the "
+        "artist as its only audience.\n\n"
         "taskbooth_mint_facts and taskbooth_find_mints report what is known of Cashu escrow mints: "
         "the NUTs each claims, its uptime and reviews on cashumints.space, the Round Robin Auditor's "
         "record, and this Operator's live lock test there. They judge nothing; the reader does. "
@@ -193,6 +198,8 @@ MINT_TEST_START_UUID = "a4a850c6-5461-490e-ad5f-4bbf6ac6959c"
 MINT_TEST_SIGN_UUID = "78fd8956-63a5-480d-811b-f100cc359344"
 MINT_TEST_LIST_UUID = "75e6cab5-5f1e-498c-a3a1-8231e1804022"
 DRAFT_TASK_UUID = "f076ae67-8f1d-4ff0-8a15-96cf8564a91f"
+SAVE_ARTIST_PROFILE_UUID = "cde65521-a15c-4b46-8af2-06e1ac36b92d"
+GET_ARTIST_PROFILE_UUID = "62b75661-d3bc-4707-aaed-1a6f87af65fd"
 
 
 def _identity(tool_id: str, capability: str, category: str, title: str, behavior: Any, intent: str) -> ToolIdentity:
@@ -260,6 +267,10 @@ _DOMAIN_TOOLS: list[ToolIdentity] = [
               "File a task you posted in a Project of an Organization you are in, or move it to another"),
     _identity(REPUTATION_UUID, "reputation", "free", "An npub's reputation", READS,
               "Counts of what an npub did on commissions as client, artist, arbiter and inspector"),
+    _identity(SAVE_ARTIST_PROFILE_UUID, "save_artist_profile", "write", "Save your artist profile", WRITES,
+              "Keep what you show clients as an artist, and the npubs you let read it"),
+    _identity(GET_ARTIST_PROFILE_UUID, "get_artist_profile", "read", "Read an artist profile", READS,
+              "Your own artist profile, or one an artist lets you read"),
     _identity(STANDARD_TERMS_UUID, "standard_terms", "free", "The Standard Terms", READS,
               "The Standard Terms a cover page puts a job under, with the hash a signature covers"),
     _identity(OFFER_TERMS_UUID, "offer_terms", "read", "Read the offer to sign", READS,
@@ -1320,6 +1331,64 @@ async def list_rubric_templates(npub: PatronNpub = "") -> dict[str, Any]:
     """The rubrics you have kept."""
     return {"ok": True, "templates": await (await store()).templates_of(runtime.resolve_npub(npub))}
 
+
+
+# ---------------------------------------------------------------------------
+# Artist profiles
+# ---------------------------------------------------------------------------
+
+
+@tool
+@runtime.paid_tool(SAVE_ARTIST_PROFILE_UUID)
+async def save_artist_profile(
+    headline: str = "",
+    disciplines: list[str] | None = None,
+    about_work: str = "",
+    rate_card: list[dict[str, Any]] | None = None,
+    availability: dict[str, Any] | None = None,
+    portfolio: list[dict[str, Any]] | None = None,
+    listing: str = "private",
+    viewers: list[str] | None = None,
+    npub: PatronNpub = "",
+) -> dict[str, Any]:
+    """Keep the profile you show clients as an artist, replacing the one you had.
+
+    Nothing lists it. listing "private" (the default) keeps it to yourself; "invite"
+    lets the npubs in viewers read it with taskbooth_get_artist_profile. A viewer
+    never sees who else may. Your name and picture come from your Nostr profile.
+
+    Args:
+        headline: One line, e.g. "Portraits in oil, from life or photographs".
+        disciplines: Up to 8 short tags, e.g. ["portrait", "oil"].
+        about_work: How you work, in a paragraph or two.
+        rate_card: Up to 10 starting rates: {label, unit: hour|day|piece|project, sats, note}.
+        availability: {status: open|limited|closed, next_open_at (Unix seconds, or 0), note}.
+        portfolio: Up to 12 links to work you choose to show: {title, url (https://), note}.
+        listing: "private" or "invite".
+        viewers: The npubs who may read it while it is "invite" (up to 500).
+    """
+    profile = {"headline": headline, "disciplines": disciplines, "about_work": about_work, "rate_card": rate_card,
+               "availability": availability, "portfolio": portfolio}
+    db = await store()
+    await db.save_artist_profile(runtime.resolve_npub(npub), profile, listing, viewers)
+    return {"ok": True}
+
+
+@tool
+@runtime.paid_tool(GET_ARTIST_PROFILE_UUID)
+async def get_artist_profile(of_npub: str = "", npub: PatronNpub = "") -> dict[str, Any]:
+    """An artist's profile, if they let you read it, or your own.
+
+    Your own comes whole, with its listing and viewers, or as null before you save one.
+    Anyone else's comes without who may read it; one you may not read is refused in the
+    same words as one that does not exist.
+
+    Args:
+        of_npub: Whose profile. Omit for your own.
+    """
+    caller = runtime.resolve_npub(npub)
+    db = await store()
+    return {"ok": True, "profile": await _do(db.artist_profile(caller, str(of_npub) or caller))}
 
 
 # ---------------------------------------------------------------------------

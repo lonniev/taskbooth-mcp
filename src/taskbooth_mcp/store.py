@@ -30,7 +30,7 @@ import secrets
 import time
 from typing import Any
 
-from taskbooth_mcp import feed, orgs, terms
+from taskbooth_mcp import artists, feed, orgs, terms
 from taskbooth_mcp.agreement import VERDICTS, inspection_hash, offer_hash, offer_statement
 from taskbooth_mcp.escrow import FUNDED_STATES, INVOICED, SETTLED, escrow_summary
 from taskbooth_mcp.lifecycle import (
@@ -124,6 +124,14 @@ def _whole(value: Any, what: str, *, least: int = 0, most: int = 2**53) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not least <= value <= most:
         raise ValueError(f"The {what} must be a whole number from {least} to {most}.")
     return value
+
+
+def checked_https(value: Any, what: str, limit: int = 500, *, required: bool = False) -> str:
+    """An https:// address with no spaces in it, or ``""`` when none is given and none is required."""
+    url = _text(value, what, limit, required=required)
+    if url and (not url.startswith("https://") or any(c.isspace() for c in url)):
+        raise ValueError(f"The {what} must be an https:// address.")
+    return url
 
 
 def checked_site(value: Any) -> str:
@@ -299,9 +307,7 @@ def checked_cover(value: Any, rubric: dict[str, Any], *, purchaser: str = "",
     if unknown:
         raise ValueError(f"A cover page has no field {', '.join(unknown)}. Its fields: {', '.join(_COVER_FIELDS)}.")
 
-    url = _text(value.get("spec_url", ""), "spec URL", 500)
-    if url and (not url.startswith("https://") or any(c.isspace() for c in url)):
-        raise ValueError("The spec URL must be an https:// address.")
+    url = checked_https(value.get("spec_url", ""), "spec URL")
     digest = _text(value.get("spec_hash", ""), "spec hash", 64)
     if digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
         raise ValueError("The spec hash is a sha256 in 64 lowercase hex characters.")
@@ -464,6 +470,12 @@ class TaskStore:
              "test_id TEXT PRIMARY KEY, mint TEXT NOT NULL, started_at BIGINT NOT NULL, "
              "finished_at BIGINT, data_enc TEXT NOT NULL)"),
             f"CREATE INDEX IF NOT EXISTS idx_taskbooth_mint_tests_mint ON {self._t('taskbooth_mint_tests')}(mint)",
+            (f"CREATE TABLE IF NOT EXISTS {self._t('taskbooth_artist_profiles')} ("
+             "npub TEXT PRIMARY KEY, listing TEXT NOT NULL, updated_at BIGINT NOT NULL, data_enc TEXT NOT NULL)"),
+            (f"CREATE TABLE IF NOT EXISTS {self._t('taskbooth_artist_viewers')} ("
+             "artist_npub TEXT NOT NULL, viewer_npub TEXT NOT NULL, PRIMARY KEY (artist_npub, viewer_npub))"),
+            (f"CREATE INDEX IF NOT EXISTS idx_taskbooth_artist_viewers_viewer "
+             f"ON {self._t('taskbooth_artist_viewers')}(viewer_npub)"),
         ):
             await self._neon._execute(sql, [])
 
@@ -1860,6 +1872,53 @@ class TaskStore:
         return org_id, project_id
 
     # -- calendar feeds ------------------------------------------------------
+
+    # -- artist profiles -----------------------------------------------------
+
+    async def save_artist_profile(self, artist: str, profile: dict[str, Any], listing: Any = artists.PRIVATE,
+                                  viewers: Any = None, at: int | None = None) -> None:
+        """Keep ``artist``'s profile and who may read it, replacing what was there."""
+        at = int(time.time()) if at is None else at
+        artist = checked_npub(artist, "artist")
+        listing = artists.checked_listing(listing)
+        named = artists.checked_viewers([] if viewers is None else viewers, artist=artist, npub=checked_npub)
+        sealed = self._seal(artists.checked_profile(profile, text=_text, whole=_whole, https=checked_https))
+        await self._neon._execute(
+            f"INSERT INTO {self._t('taskbooth_artist_profiles')} (npub, listing, updated_at, data_enc) "
+            "VALUES ($1, $2, $3, $4) ON CONFLICT (npub) DO UPDATE SET listing = excluded.listing, "
+            "updated_at = excluded.updated_at, data_enc = excluded.data_enc",
+            [artist, listing, at, sealed],
+        )
+        await self._neon._execute(
+            f"DELETE FROM {self._t('taskbooth_artist_viewers')} WHERE artist_npub = $1", [artist])
+        for viewer in named:
+            await self._neon._execute(
+                f"INSERT INTO {self._t('taskbooth_artist_viewers')} (artist_npub, viewer_npub) VALUES ($1, $2)",
+                [artist, viewer],
+            )
+
+    async def artist_profile(self, npub: str, of: str) -> dict[str, Any] | None:
+        """``of``'s profile as ``npub`` may see it.
+
+        The artist sees it whole, with its listing and viewers, or ``None`` before
+        they have saved one. A viewer sees the profile without who else may see it.
+        Anyone else is told there is none, in the same words as when there is none.
+        """
+        rows = await self._rows(
+            f"SELECT npub, listing, updated_at, data_enc FROM {self._t('taskbooth_artist_profiles')} WHERE npub = $1",
+            [str(of)],
+        )
+        viewers = frozenset(r["viewer_npub"] for r in await self._rows(
+            f"SELECT viewer_npub FROM {self._t('taskbooth_artist_viewers')} WHERE artist_npub = $1", [str(of)]))
+        if not rows or not artists.may_see(rows[0]["npub"], rows[0]["listing"], viewers, npub):
+            if rows or npub != of:
+                raise NotYours("No artist profile for that npub is yours to see.")
+            return None
+        row = rows[0]
+        profile = {"npub": row["npub"], "updated_at": int(row["updated_at"]), **self._open(row["data_enc"])}
+        if npub == row["npub"]:
+            profile |= {"listing": row["listing"], "viewers": sorted(viewers)}
+        return profile
 
     async def publish_feed(self, owner: str, name: str, zone: str, at: int | None = None,
                            site: str = "") -> dict[str, Any]:
