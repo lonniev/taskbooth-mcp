@@ -46,8 +46,7 @@ def billing(monkeypatch):
     monkeypatch.setattr(server.runtime, "debit_or_deny", debit_or_deny)
     monkeypatch.setattr(server.runtime, "rollback_debit", rollback_debit)
     monkeypatch.setattr(server.runtime, "inject_low_balance_warning", same)
-    for name in ("fire_and_forget_demand_increment", "fire_and_forget_supply_increment",
-                 "fire_and_forget_notarize_if_stale"):
+    for name in ("fire_and_forget_demand_increment", "fire_and_forget_supply_increment"):
         monkeypatch.setattr(server.runtime, name, lambda *a, **k: None)
     return calls
 
