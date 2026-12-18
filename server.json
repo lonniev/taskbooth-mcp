@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.lonniev/taskbooth-mcp",
+  "name": "com.tollbooth-dpyc/taskbooth-mcp",
   "title": "Task Booth",
   "description": "Task Booth — work with a signed rubric, paid in sats once graded — a Tollbooth DPYC™ Operator",
   "websiteUrl": "https://cafe.tollbooth-dpyc.com/products/taskbooth-mcp",
