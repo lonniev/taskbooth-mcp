@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 from fastmcp import FastMCP
+from fastmcp.skills.provider import SkillCatalogProvider
 from mcp.types import Icon
 from tollbooth import cashu
 from tollbooth.credential_templates import CredentialTemplate, FieldSpec
@@ -44,7 +45,7 @@ from tollbooth.tool_identity import (
     ToolIdentity,
 )
 
-from taskbooth_mcp import __version__, draft, escrow, feed, minttest, payout, price, terms
+from taskbooth_mcp import __version__, catalog, draft, escrow, feed, minttest, payout, price, terms
 from taskbooth_mcp import mints as watch
 from taskbooth_mcp.agreement import inspection_hash, inspection_statement
 from taskbooth_mcp.lifecycle import Action, State
@@ -125,9 +126,16 @@ mcp = FastMCP(
         "taskbooth_calendar_publish mints a calendar feed of your tasks for a phone's "
         "calendar app; taskbooth_calendar_list and taskbooth_calendar_revoke manage it.\n\n"
         "taskbooth_list_tasks shows every task you have a part in; taskbooth_get_task "
-        "and taskbooth_task_history show one. A task past its needed-by time and "
-        "still unclaimed reads as expired. Times are Unix seconds. One npub may hold "
-        "every role on a task, so you can post, claim, grade and pay yourself to try it.\n\n"
+        "and taskbooth_task_history show one. A task may carry opaque reference URIs "
+        "(refs) that name work in another system; taskbooth_list_tasks keeps those "
+        "that match a ref, and pages with limit and offset. taskbooth_task_receipts "
+        "lists the deposit, milestones and award confirmed paid on a task. A task "
+        "past its needed-by time and still unclaimed reads as expired. Times are Unix "
+        "seconds. One npub may hold every role on a task, so you can post, claim, "
+        "grade and pay yourself to try it.\n\n"
+        "The composition skill skill://commission-referenced-asset/SKILL.md, also "
+        "served as the prompt commission_referenced_asset, explains commissioning "
+        "work on a referenced asset and handing receipts to the owning system of record.\n\n"
         "## Operator onboarding\n"
         "Call taskbooth_get_operator_onboarding_status to check readiness.\n"
         "1. Register with an Authority (provides a Neon database automatically)\n"
@@ -213,6 +221,7 @@ GET_PITCH_UUID = "eb7e467c-21a8-4be0-acbe-15ceadc9f99e"
 REVISE_PITCH_UUID = "ab2797a5-95ab-4256-915f-f0ca8d415f4f"
 WITHDRAW_PITCH_UUID = "6b5e32d8-5911-4e9f-a354-5bf65932aef9"
 DECLINE_PITCH_UUID = "0e8a37b3-2c68-4bb5-9ec3-f792fa716737"
+TASK_RECEIPTS_UUID = "0ce248cd-1f77-4612-8a4f-8470ff380623"
 
 
 def _identity(tool_id: str, capability: str, category: str, title: str, behavior: Any, intent: str) -> ToolIdentity:
@@ -232,6 +241,8 @@ _DOMAIN_TOOLS: list[ToolIdentity] = [
               "Every task the caller posted, performs, grades or may claim"),
     _identity(GET_TASK_UUID, "get_task", "read", "Get a task", READS,
               "One task whole, with its payout when one is owed"),
+    _identity(TASK_RECEIPTS_UUID, "task_receipts", "read", "Task receipts", READS,
+              "The deposit, milestones and award confirmed paid on a task"),
     _identity(TASK_HISTORY_UUID, "task_history", "read", "Task history", READS,
               "Every move made on a task, with who made it and when"),
     _identity(CLAIM_TASK_UUID, "claim_task", "write", "Claim a task", WRITES,
@@ -465,6 +476,17 @@ tool = register_standard_tools(
     service_version=__version__,
 )
 
+mcp.add_provider(SkillCatalogProvider(catalog.skill_objects()))
+
+
+@mcp.prompt(
+    name="commission_referenced_asset",
+    title="Commission work on a referenced asset",
+    description="Commission work on a referenced asset and hand receipts to the owning system of record.",
+)
+def commission_referenced_asset_prompt() -> str:
+    return catalog.get_skill("commission-referenced-asset")["body"]
+
 _STORE: TaskStore | None = None
 
 
@@ -547,6 +569,7 @@ async def post_task(
     milestones: list[dict[str, Any]] | None = None,
     site: str = "",
     pitch_id: str = "",
+    refs: list[str] | None = None,
     npub: PatronNpub = "",
 ) -> dict[str, Any]:
     """Post a task for others (or yourself) to claim.
@@ -602,6 +625,8 @@ async def post_task(
             and every task posted with no site (taskbooth_list_tasks). Omit for none.
         pitch_id: Post it from a pitch sent to you (taskbooth_list_pitches). It is then for the artist who
             sent it alone: give an empty audience, or only them. The pitch reads as accepted with this task.
+        refs: Opaque reference URIs this task is about, such as folio://office/<id>/asset/<id>.
+            Each must be a URI; this Operator stores them and does not interpret them. At most 20.
     """
     db = await store()
     task_id = await db.post(
@@ -609,7 +634,7 @@ async def post_task(
         description=description, earliest_start=earliest_start, every_days=every_days,
         tie_breaker=tie_breaker, assessors=assessors, org_id=org_id, project_id=project_id,
         purchaser_signature=signature, late=late, deposit_pct=deposit_pct, cover=cover, milestones=milestones,
-        site=site, escrow_mints=await escrow_mints(), pitch_id=pitch_id,
+        site=site, escrow_mints=await escrow_mints(), pitch_id=pitch_id, refs=refs,
     )
     return {"ok": True, "task": await db.get(runtime.resolve_npub(npub), task_id)}
 
@@ -628,6 +653,7 @@ async def edit_task(
     deposit_pct: int | None = None,
     cover: dict[str, Any] | None = None,
     milestones: list[dict[str, Any]] | None = None,
+    refs: list[str] | None = None,
     signature: str = "",
     npub: PatronNpub = "",
 ) -> dict[str, Any]:
@@ -639,13 +665,13 @@ async def edit_task(
 
     Args:
         task_id: The task.
-        title, description, rubric, audience, needed_by, every_days, late, deposit_pct, cover, milestones:
+        title, description, rubric, audience, needed_by, every_days, late, deposit_pct, cover, milestones, refs:
             As in post_task.
         signature: Your signature on the changed offer, when your client makes one.
     """
     given = {"title": title, "description": description, "rubric": rubric, "audience": audience,
              "needed_by": needed_by, "every_days": every_days, "late": late, "deposit_pct": deposit_pct,
-             "cover": cover, "milestones": milestones}
+             "cover": cover, "milestones": milestones, "refs": refs}
     changes = {k: v for k, v in given.items() if v is not None}
     db = await store()
     task = await _do(db.edit(runtime.resolve_npub(npub), str(task_id), changes, signature=signature,
@@ -673,14 +699,24 @@ async def nudge_task(task_id: str, kind: str, npub: PatronNpub = "") -> dict[str
 
 @tool
 @runtime.paid_tool(LIST_TASKS_UUID)
-async def list_tasks(site: str = "", npub: PatronNpub = "") -> dict[str, Any]:
+async def list_tasks(site: str = "", ref: str = "", limit: int = 0, offset: int = 0,
+                     npub: PatronNpub = "") -> dict[str, Any]:
     """Every task you posted, perform, grade, or may claim, and every task filed in your Organizations'
     Projects; soonest needed first. Each task's org_id and project_id say where it is filed.
 
     Args:
         site: Only that site's tasks and those posted with no site. Omit for every task.
+        ref: Only tasks that carry this reference URI. Omit for every task.
+        limit: How many tasks to return. 0 returns every matching task from offset on.
+        offset: How many matching tasks to skip before the page.
     """
-    return {"ok": True, "tasks": await _do((await store()).tasks_of(runtime.resolve_npub(npub), site=site))}
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise ValueError("The limit is a whole number of tasks, 0 or more.")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("The offset is a whole number of tasks, 0 or more.")
+    tasks = await _do((await store()).tasks_of(runtime.resolve_npub(npub), site=site, ref=ref))
+    page = tasks[offset:] if limit == 0 else tasks[offset:offset + limit]
+    return {"ok": True, "tasks": page, "total": len(tasks), "limit": limit, "offset": offset}
 
 
 @tool
@@ -699,6 +735,22 @@ async def get_task(task_id: str, npub: PatronNpub = "") -> dict[str, Any]:
         if kept:
             out["payout"] = payout.as_handed_over(kept)
     return out
+
+
+@tool
+@runtime.paid_tool(TASK_RECEIPTS_UUID)
+async def task_receipts(task_id: str, npub: PatronNpub = "") -> dict[str, Any]:
+    """The payments confirmed on a task: its deposit, each paid milestone, and the award.
+
+    Each receipt is {kind: deposit|milestone|award, sats, payment_hash, paid_at, payer, payee,
+    refs, cover_page_ip_option}. Anyone who may see the task (taskbooth_get_task) may read them.
+    Unpaid invoices are left out.
+
+    Args:
+        task_id: The task.
+    """
+    db = await store()
+    return {"ok": True, "receipts": await _do(db.receipts(runtime.resolve_npub(npub), str(task_id)))}
 
 
 @tool
