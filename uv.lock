@@ -1546,7 +1546,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16.0" },
-    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.148.0" },
+    { name = "tollbooth-dpyc", extras = ["nostr", "telemetry"], specifier = "==0.151.0" },
     { name = "tzdata", specifier = ">=2025.1" },
 ]
 provides-extras = ["dev"]
@@ -1559,7 +1559,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/89/6df40b0c5fd9a1c30
 
 [[package]]
 name = "tollbooth-dpyc"
-version = "0.148.0"
+version = "0.151.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coincurve" },
@@ -1567,9 +1567,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pynostr" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/56/36/1ca35130dcc8659a327a063a0ee2f68aa360b89132ac16eb6ccb2cca598d/tollbooth_dpyc-0.148.0.tar.gz", hash = "sha256:e2bca46c82f241f4ac15bbf3f62a53c9931055ed04715b774f71b234437a26fe", size = 3184360, upload-time = "2026-12-28T16:18:03.99Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/6c/f1b32dd8e1a15158fd338bfd0160438290248d7d23e42acdf013aa743ba6/tollbooth_dpyc-0.151.0.tar.gz", hash = "sha256:cbb5e905cf99046d99fa619139605abb18842866a554c972ae6fcab50330db94", size = 3206928, upload-time = "2026-12-29T17:45:48.982Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/89/5d8913501c993917b3fa30d5548dcc673d207352ecd73a0e3934920c367e/tollbooth_dpyc-0.148.0-py3-none-any.whl", hash = "sha256:0c34cfb44a1e97cb2219d7ab4a54749c7ad0ba385ac9fc112ce28316e6fbd6b3", size = 606899, upload-time = "2026-12-28T16:18:01.881Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/7a/eb7c24612dd65a5e613f149d2e8eb648e0e73d2d76358c2898dc1b8c3b4a/tollbooth_dpyc-0.151.0-py3-none-any.whl", hash = "sha256:f73ce1183445845edf7bb74043f48b0133eb1588810a7bd29c77529aacc7e13d", size = 623542, upload-time = "2026-12-29T17:45:46.684Z" },
 ]
 
 [package.optional-dependencies]
