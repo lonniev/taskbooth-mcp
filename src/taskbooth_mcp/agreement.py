@@ -56,6 +56,8 @@ def offer_statement(task: dict[str, Any]) -> str:
         f"Late: {_late(task.get('late') or {'kind': 'full'})}",
         f"Deposit: {int(task.get('deposit_pct') or 0)}% of the top grade on claim",
     ]
+    for ref in task.get("refs") or []:
+        lines.append(f"Ref: {_line(ref)}")
     for m in task.get("milestones") or []:
         lines.append(f"Milestone: {m['name']}, {m['pct']}% of the top grade from {_when(m['due_at'])}")
     cover = task.get("cover")

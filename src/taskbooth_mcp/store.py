@@ -26,9 +26,11 @@ Three rules the SQL keeps:
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from taskbooth_mcp import artists, feed, orgs, pitches, terms
 from taskbooth_mcp.agreement import VERDICTS, inspection_hash, offer_hash, offer_statement
@@ -72,7 +74,12 @@ NUDGE_DUE_WINDOW = 2 * 86_400
 NUDGE_GAP = 12 * 3_600
 #: The task fields an edit may change, and nothing else.
 EDITABLE = ("title", "description", "rubric", "audience", "needed_by", "every_days", "late", "deposit_pct",
-            "cover", "milestones")
+            "cover", "milestones", "refs")
+#: How many opaque reference URIs a task may carry, and how long each may be.
+MAX_REFS = 20
+MAX_REF = 500
+#: RFC 3986 scheme: a letter, then letters, digits, plus, hyphen or dot.
+_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
 
 _TASK_COLUMNS = (
     "task_id, purchaser_npub, performer_npub, state, final, needed_by, series_id, occurrence, "
@@ -90,6 +97,43 @@ class NotYours(LookupError):
 
 def new_id() -> str:
     return secrets.token_hex(8)
+
+
+def receipts_of(task: dict[str, Any], payout: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Confirmed payments on a task, oldest kind first: deposit, milestones, then the award.
+
+    Each receipt is ``{kind, sats, payment_hash, paid_at, payer, payee, refs,
+    cover_page_ip_option}``. Unpaid invoices are left out. ``kind`` is
+    ``deposit``, ``milestone`` or ``award``.
+    """
+    refs = list(task.get("refs") or [])
+    cover = task.get("cover") or {}
+    ip_option = str(cover.get("ip_option") or "")
+    payer = task["purchaser"]
+    payee = task.get("performer") or ""
+    receipts: list[dict[str, Any]] = []
+
+    def add(kind: str, record: dict[str, Any]) -> None:
+        paid_at = record.get("paid_at")
+        payment_hash = record.get("payment_hash")
+        if not paid_at or not payment_hash:
+            return
+        receipts.append({
+            "kind": kind,
+            "sats": int(record["sats"]),
+            "payment_hash": str(payment_hash),
+            "paid_at": int(paid_at),
+            "payer": payer,
+            "payee": payee,
+            "refs": refs,
+            "cover_page_ip_option": ip_option,
+        })
+
+    add("deposit", task.get("deposit") or {})
+    for milestone in task.get("milestones") or []:
+        add("milestone", milestone)
+    add("award", payout or {})
+    return receipts
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +185,29 @@ def checked_deliverables(items: Any) -> list[str]:
     return [_text(d, "deliverable", 200, required=True) for d in items]
 
 
+def checked_ref(value: Any, what: str = "reference") -> str:
+    """An opaque URI, stored as given. The scheme is required; nothing else is interpreted."""
+    uri = _text(value, what, MAX_REF, required=True)
+    if any(c.isspace() for c in uri):
+        raise ValueError(f"The {what} must be a URI with no spaces in it.")
+    parsed = urlsplit(uri)
+    if not parsed.scheme or not _URI_SCHEME.match(parsed.scheme):
+        raise ValueError(f"The {what} must be a URI, such as scheme://path.")
+    return uri
+
+
+def checked_refs(value: Any) -> list[str]:
+    """The reference URIs a task carries: a list of at most :data:`MAX_REFS`, each a URI, none twice."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_REFS:
+        raise ValueError(f"The references are a list of at most {MAX_REFS} URIs.")
+    refs = [checked_ref(item) for item in value]
+    if len(set(refs)) != len(refs):
+        raise ValueError("A task cannot name the same reference twice.")
+    return refs
+
+
 def checked_site(value: Any) -> str:
     """The site a task was posted from, e.g. "chipin": a short lowercase name, or "" for none.
 
@@ -156,6 +223,11 @@ def checked_site(value: Any) -> str:
 def _on_site(task: dict[str, Any], site: str) -> bool:
     """Whether a site lists this task: its own, and every task no site stamped."""
     return not site or task.get("site", "") in ("", site)
+
+
+def _on_ref(task: dict[str, Any], ref: str) -> bool:
+    """Whether a task carries this reference URI. An empty filter keeps every task."""
+    return not ref or ref in (task.get("refs") or [])
 
 
 def checked_rubric(rubric: Any) -> dict[str, Any]:
@@ -562,6 +634,7 @@ class TaskStore:
         view.setdefault("deposit_pct", 0)
         view.setdefault("cover", None)
         view.setdefault("milestones", [])
+        view.setdefault("refs", [])
         signed = task.get("agreement") or {}
         view["agreement"] = {"purchaser_signed": bool(signed.get("purchaser")),
                              "performer_signed": bool(signed.get("performer")),
@@ -708,12 +781,14 @@ class TaskStore:
             task = await self._load(task_id) or task
         return self._view(task, roles, at)
 
-    async def tasks_of(self, npub: str, at: int | None = None, site: str = "") -> list[dict[str, Any]]:
+    async def tasks_of(self, npub: str, at: int | None = None, site: str = "",
+                       ref: str = "") -> list[dict[str, Any]]:
         """Every task ``npub`` posted, performs, grades, or may claim, and every task filed in their
         Organizations; soonest needed first.
 
         A recurring task found expired is given its next occurrence here, by
-        this read, since nothing runs in the background to do it.
+        this read, since nothing runs in the background to do it. ``ref`` keeps
+        only tasks that carry that URI.
         """
         at = int(time.time()) if at is None else at
         for _ in range(2):
@@ -744,7 +819,9 @@ class TaskStore:
         orgs_in = await self.orgs_in(npub)
         seen = [(t, self._roles(t, npub, orgs_in)) for t in tasks]
         site = checked_site(site)
-        return [self._view(t, roles, at) for t, roles in seen if self._may_see(t, roles) and _on_site(t, site)]
+        ref = checked_ref(ref, "reference filter") if ref else ""
+        return [self._view(t, roles, at) for t, roles in seen
+                if self._may_see(t, roles) and _on_site(t, site) and _on_ref(t, ref)]
 
     async def events(self, npub: str, task_id: str) -> list[dict[str, Any]]:
         """The task's history, oldest first, for anyone with a part in it beyond the audience."""
@@ -788,6 +865,7 @@ class TaskStore:
         milestones: list[dict[str, Any]] | None = None,
         escrow_mints: tuple[str, ...] = (),
         pitch_id: str = "",
+        refs: list[str] | None = None,
         at: int | None = None,
     ) -> str:
         """Post a task. The purchaser may name themselves in the audience.
@@ -806,6 +884,7 @@ class TaskStore:
             description=description, earliest_start=earliest_start, every_days=every_days,
             tie_breaker=tie_breaker, assessors=assessors, signature=purchaser_signature, late=late,
             deposit_pct=deposit_pct, cover=cover, milestones=milestones, mints=escrow_mints, at=at,
+            refs=refs,
         )
         data["site"] = checked_site(site)
         org_id, project_id = await self._filing(purchaser, org_id, project_id)
@@ -833,7 +912,7 @@ class TaskStore:
         purchaser: str, *, title: Any, rubric: Any, audience: Any, needed_by: Any, description: Any,
         earliest_start: Any, every_days: Any, tie_breaker: Any, assessors: Any, signature: Any,
         late: Any, at: int, deposit_pct: Any = 0, cover: Any = None, milestones: Any = None,
-        mints: tuple[str, ...] = (),
+        mints: tuple[str, ...] = (), refs: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """A task's terms checked as a post or an edit hands them in: its needed-by time and sealed data.
 
@@ -877,6 +956,7 @@ class TaskStore:
             "deposit_pct": deposit_pct,
             "cover": page,
             "milestones": checked_milestones(milestones, deposit_pct=deposit_pct, needed_by=needed_by, at=at),
+            "refs": checked_refs(refs),
         }
 
     async def _insert(
@@ -1278,6 +1358,7 @@ class TaskStore:
             assessors=[n for n in task["assessors"] if n != task["purchaser"]],
             signature=signature, late=merged["late"], deposit_pct=merged["deposit_pct"] or 0,
             cover=merged["cover"], milestones=merged["milestones"], mints=escrow_mints, at=at,
+            refs=merged.get("refs"),
         )
         data = {k: task[k] for k in self._sealed_keys(task)} | terms
         data.pop("nudges", None)
@@ -1368,6 +1449,7 @@ class TaskStore:
         data["earliest_start"] = task["earliest_start"] + shift if task["earliest_start"] else 0
         data["signatures"] = {"purchaser": task["signatures"]["purchaser"], "performer": ""}
         data["site"] = task.get("site", "")
+        data["refs"] = list(task.get("refs") or [])
         await self._insert(
             task_id=new_id(), purchaser=task["purchaser"], needed_by=due, series_id=task["series_id"],
             occurrence=task["occurrence"] + 1, org_id=task["org_id"], project_id=task["project_id"],
@@ -1603,6 +1685,11 @@ class TaskStore:
             return None
         paid_at = rows[0]["paid_at"]
         return {"paid_at": int(paid_at) if paid_at is not None else None, **self._open(rows[0]["data_enc"])}
+
+    async def receipts(self, npub: str, task_id: str, at: int | None = None) -> list[dict[str, Any]]:
+        """The payments confirmed on a task, for anyone who may see the task itself."""
+        task = await self.get(npub, task_id, at)
+        return receipts_of(task, await self.payout(task["task_id"]))
 
     # -- rubric templates ----------------------------------------------------
 
